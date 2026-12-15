@@ -2,6 +2,7 @@ import copy
 import hashlib
 import io
 import json
+import shutil
 from pathlib import Path
 import sys
 import tempfile
@@ -35,6 +36,40 @@ LEGACY_LIMBOAPI_PIN = {
 }
 
 
+# Frozen unit-test state; never copy the mutable production dependency pins.
+FIXTURE_ENV = """PACKAGE=minecraft-network-plugins
+PACKAGE_RELEASE=1
+GRADLE_VERSION=9.1.0
+GRADLE_SHA256=aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa
+VELOCITY_VERSION=4.3.1
+VELOCITY_BUILD=45
+FLOODGATE_API_BASE_VERSION=2.2.5-SNAPSHOT
+FLOODGATE_API_VERSION=2.2.5-20260917.145236-21
+"""
+
+STABLE_LIMBOAPI_PIN = {
+    'repository': 'Elytrium/LimboAPI',
+    'release_tag': '1.2.0',
+    'source_commit': 'cd34c9c3b2951f040c840de00dd9215b37138655',
+    'release_id': 430543977,
+    'release_name': 'Release 1.2.0',
+    'asset_id': 698175322,
+    'filename': 'limboapi-1.2.0.jar',
+    'version': '1.2.0',
+    'published_at': '2026-11-01T11:41:16Z',
+    'size': 3341235,
+    'sha256': '25582ebf5567fec1c20a03ad2c6e01fa05911a76749c67e7b0192acf508f7d31',
+    'url': 'https://api.github.com/repos/Elytrium/LimboAPI/releases/assets/698175322',
+    'compatibility': 'Requires review: Minecraft 26.3 compatibility has not been confirmed for this commit',
+    'license': 'AGPL-3.0-only',
+}
+
+
+def seed_state(root, limbo=STABLE_LIMBOAPI_PIN):
+    (root/'package.env').write_text(FIXTURE_ENV)
+    (root/'limboapi-update.json').write_text(json.dumps(limbo, indent=2) + '\n')
+
+
 def velocity(build=45, version='4.3.1', channel='STABLE'):
     digest = 'a' * 64
     name = f'velocity-{version}-{build}.jar'
@@ -60,13 +95,13 @@ class LimboTests(unittest.TestCase):
 
     def test_current_stable_pin_validates(self):
         current = u.load_pin(PACKAGE, 'limboapi')
-        self.assertEqual(current['release_tag'], '1.2.0')
+        self.assertRegex(current['release_tag'], u.STABLE_LIMBO_TAG)
         self.assertEqual(u.validate_pin(current, 'limboapi'), current)
 
     def test_stable_candidate_and_migration(self):
         candidate = update.limbo_state(self.commit, self.release, self.old)
         self.assertEqual(u.validate_pin(candidate, 'limboapi'), candidate)
-        self.assertEqual(candidate, u.load_pin(PACKAGE, 'limboapi'))
+        self.assertEqual(candidate, STABLE_LIMBOAPI_PIN)
         self.assertEqual((candidate['release_tag'], candidate['source_commit'],
                           candidate['version'], candidate['filename']),
                          ('1.2.0', self.commit, '1.2.0', 'limboapi-1.2.0.jar'))
@@ -79,7 +114,7 @@ class LimboTests(unittest.TestCase):
                 u.validate_pin(pin, 'limboapi')
 
     def test_unchanged_full_commit(self):
-        current = u.load_pin(PACKAGE, 'limboapi')
+        current = copy.deepcopy(STABLE_LIMBOAPI_PIN)
         candidate = update.limbo_state(current['source_commit'], self.release, current)
         self.assertEqual(candidate, current)
         self.assertEqual(candidate['compatibility'], current['compatibility'])
@@ -231,9 +266,7 @@ class VelocityTests(unittest.TestCase):
         def read(url):
             urls.append(url)
             return [velocity(46), velocity(), velocity(44)]
-        env = u.load_env(PACKAGE)
-        self.assertEqual((env['VELOCITY_VERSION'], env['VELOCITY_BUILD']), ('4.3.1', '45'))
-        self.assertEqual(u.exact_velocity(env['VELOCITY_VERSION'], int(env['VELOCITY_BUILD']), read)['build'], 45)
+        self.assertEqual(u.exact_velocity('4.3.1', 45, read)['build'], 45)
         self.assertEqual(urls, [u.PROJECT+'/versions/4.3.1/builds'])
         missing_id = velocity()
         del missing_id['id']
@@ -242,6 +275,22 @@ class VelocityTests(unittest.TestCase):
                        {}, [None], [velocity(), None]]:
             with self.subTest(builds=builds), self.assertRaises(ValueError):
                 u.exact_velocity('4.3.1', 45, lambda url: builds)
+
+    def test_current_velocity_and_floodgate_pins_validate(self):
+        env = u.load_env(PACKAGE)
+        version = env['VELOCITY_VERSION']
+        build = int(env['VELOCITY_BUILD'])
+        urls = []
+
+        def read(url):
+            urls.append(url)
+            return [velocity(build + 1, version), velocity(build, version)]
+
+        selected = u.exact_velocity(version, build, read)
+        self.assertEqual((selected['version'], selected['build']), (version, build))
+        self.assertEqual(urls, [f'{u.PROJECT}/versions/{version}/builds'])
+        self.assertTrue(u.floodgate_url(env['FLOODGATE_API_VERSION']).endswith(
+            f"api-{env['FLOODGATE_API_VERSION']}.jar"))
 
     def test_invalid_version_context_and_build_ids(self):
         for version in ['../4.3.1', '4.3.1/evil', '4.3.1?query', '4.3.1-SNAPSHOT']:
@@ -370,13 +419,12 @@ class UpdaterWritesTests(unittest.TestCase):
         self.stable = update.limbo_state(self.commit, self.release, self.old)
 
     def test_migration_writes_only_state_and_races_write_nothing(self):
-        import shutil
         discover = update.discover_limbo
         for race in (None, 'release', 'tag'):
             with self.subTest(race=race), tempfile.TemporaryDirectory() as directory:
                 root = Path(directory)/'package'
                 shutil.copytree(PACKAGE, root)
-                (root/'limboapi-update.json').write_text(json.dumps(self.old))
+                seed_state(root, self.old)
                 before = {p.relative_to(root): p.read_bytes() for p in root.rglob('*') if p.is_file()}
                 summary = Path(directory)/'summary.md'
                 args = ['update.py', '--directory', str(root), '--summary', str(summary)]
@@ -416,45 +464,56 @@ class UpdaterWritesTests(unittest.TestCase):
                     self.assertIn(self.commit, summary.read_text())
 
     def test_unchanged_upstreams_do_not_rewrite_state(self):
-        import shutil
+        self.assert_no_update('4.3.1', 45)
+
+    def test_older_velocity_does_not_rewrite_state(self):
+        for version, build in [('4.3.1', 44), ('4.3.0', 999)]:
+            with self.subTest(version=version, build=build):
+                self.assert_no_update(version, build)
+
+    def assert_no_update(self, version, build):
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
-            for name in ('package.env', 'limboapi-update.json'):
-                shutil.copyfile(PACKAGE/name, root/name)
+            seed_state(root)
             before = {p.name: p.read_bytes() for p in root.iterdir()}
             args = ['update.py', '--directory', str(root), '--summary', str(root/'summary.md')]
             with patch.object(sys, 'argv', args), \
                     patch.object(update, 'discover_limbo', return_value=self.stable), \
-                    patch.object(update, 'discover_velocity', return_value=u.velocity_state('4.3.1', velocity())), \
+                    patch.object(update, 'discover_velocity', return_value=u.velocity_state(version, velocity(build, version))), \
                     patch.object(update, 'read_bytes', return_value=(PACKAGE/'tests/fixtures/floodgate.xml').read_bytes()), \
                     patch.object(update, 'acquire_floodgate'):
                 update.main()
             self.assertEqual(before, {name: (root/name).read_bytes() for name in before})
+            self.assertEqual({p.name for p in root.iterdir()}, set(before) | {'summary.md'})
+            self.assertNotIn(' -> ', (root/'summary.md').read_text())
 
     def test_newer_velocity_and_floodgate_change_only_reviewed_fields(self):
-        import shutil
-        with tempfile.TemporaryDirectory() as directory:
-            root = Path(directory)
-            for name in ('package.env', 'limboapi-update.json'):
-                shutil.copyfile(PACKAGE/name, root/name)
-            limbo_before = (root/'limboapi-update.json').read_bytes()
-            before = u.load_env(root)
-            args = ['update.py', '--directory', str(root), '--summary', str(root/'summary.md')]
-            xml = (PACKAGE/'tests/fixtures/floodgate.xml').read_bytes().replace(
-                b'20260917.145236-21', b'20260918.145236-22')
-            with patch.object(sys, 'argv', args), \
-                    patch.object(update, 'discover_limbo', return_value=self.stable), \
-                    patch.object(update, 'discover_velocity', return_value=u.velocity_state('4.3.1', velocity(46))), \
-                    patch.object(update, 'read_bytes', return_value=xml), \
-                    patch.object(update, 'acquire_floodgate'):
-                update.main()
-            after = u.load_env(root)
-            self.assertEqual({key for key in before if before[key] != after[key]},
-                             {'VELOCITY_BUILD', 'FLOODGATE_API_VERSION'})
-            self.assertEqual((root/'limboapi-update.json').read_bytes(), limbo_before)
-            summary = (root/'summary.md').read_text()
-            self.assertIn('Velocity 4.3.1 build 45 -> Velocity 4.3.1 build 46', summary)
-            self.assertIn('Floodgate API 2.2.5-20260917.145236-21 -> Floodgate API 2.2.5-20260918.145236-22', summary)
+        for version, build, changed_keys in [
+                ('4.3.1', 46, {'VELOCITY_BUILD', 'FLOODGATE_API_VERSION'}),
+                ('4.4.0', 1, {'VELOCITY_VERSION', 'VELOCITY_BUILD', 'FLOODGATE_API_VERSION'})]:
+            with self.subTest(version=version, build=build), tempfile.TemporaryDirectory() as directory:
+                root = Path(directory)
+                seed_state(root)
+                limbo_before = (root/'limboapi-update.json').read_bytes()
+                before = u.load_env(root)
+                args = ['update.py', '--directory', str(root), '--summary', str(root/'summary.md')]
+                xml = (PACKAGE/'tests/fixtures/floodgate.xml').read_bytes().replace(
+                    b'20260917.145236-21', b'20260918.145236-22')
+                with patch.object(sys, 'argv', args), \
+                        patch.object(update, 'discover_limbo', return_value=self.stable), \
+                        patch.object(update, 'discover_velocity', return_value=u.velocity_state(version, velocity(build, version))), \
+                        patch.object(update, 'read_bytes', return_value=xml), \
+                        patch.object(update, 'acquire_floodgate'):
+                    update.main()
+                after = u.load_env(root)
+                self.assertEqual(before.keys(), after.keys())
+                self.assertEqual({key for key in before if before[key] != after[key]}, changed_keys)
+                self.assertEqual((after['VELOCITY_VERSION'], after['VELOCITY_BUILD']), (version, str(build)))
+                self.assertEqual(after['FLOODGATE_API_VERSION'], '2.2.5-20260918.145236-22')
+                self.assertEqual((root/'limboapi-update.json').read_bytes(), limbo_before)
+                summary = (root/'summary.md').read_text()
+                self.assertIn(f'Velocity 4.3.1 build 45 -> Velocity {version} build {build}', summary)
+                self.assertIn('Floodgate API 2.2.5-20260917.145236-21 -> Floodgate API 2.2.5-20260918.145236-22', summary)
 
 
 class PayloadTests(unittest.TestCase):
