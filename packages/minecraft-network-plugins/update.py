@@ -4,9 +4,13 @@ import argparse
 import hashlib
 import json
 from pathlib import Path
+import subprocess
 import tempfile
-from upstream import GITHUB, PROJECT, MAX_JAR_SIZE, open_url, read_json, require, matches, validate_pin, load_pin, load_env, velocity_state, MAVEN, read_bytes, parse_floodgate, newer_floodgate, newer_velocity, acquire_floodgate
+import urllib.request
+import zipfile
+from upstream import GITHUB, PROJECT, MAX_JAR_SIZE, download, open_url, read_json, require, matches, validate_pin, load_pin, load_env, velocity_state, MAVEN, read_bytes, parse_floodgate, newer_floodgate, newer_velocity, acquire_floodgate
 from upstream import STABLE_LIMBO_TAG
+import smoke_test
 
 
 def tag_commit(tag, read=read_json):
@@ -85,7 +89,7 @@ def stable_velocity(version, builds):
     return velocity_state(version, build)
 
 
-def discover_velocity(read=read_json):
+def discover_velocity_candidates(read=read_json, limit=8):
     project = read(PROJECT)
     require(project.get('project', {}).get('id') == 'velocity', 'Unexpected PaperMC project')
     groups = project.get('versions')
@@ -98,11 +102,90 @@ def discover_velocity(read=read_json):
             # Snapshot and prerelease versions cannot be stable compile inputs.
             if matches(r'[0-9]+(?:\.[0-9]+){1,3}', version):
                 candidates.append(version)
+    found = []
     for version in sorted(set(candidates), key=lambda v: tuple(map(int, v.split('.'))), reverse=True):
         state = stable_velocity(version, read(f'{PROJECT}/versions/{version}/builds'))
         if state is not None:
-            return state
-    raise ValueError('No STABLE Velocity build found')
+            found.append(state)
+            if limit is not None and len(found) >= limit:
+                break
+    if not found:
+        raise ValueError('No STABLE Velocity build found')
+    return found
+
+
+def discover_velocity(read=read_json):
+    return discover_velocity_candidates(read=read, limit=None)[0]
+
+
+def select_compatible_velocity(candidates, current_version, current_build, verifier, allow_downgrade=False):
+    skipped = []
+    current_key = (tuple(map(int, current_version.split('.'))), int(current_build))
+    for candidate in candidates:
+        candidate_key = (tuple(map(int, candidate['version'].split('.'))), candidate['build'])
+        try:
+            verifier(candidate)
+        except Exception as error:
+            skipped.append((candidate, str(error).splitlines()[0][:240]))
+            continue
+        if candidate_key > current_key or allow_downgrade:
+            return candidate, skipped
+        return candidate, skipped
+    raise ValueError('No compatible STABLE Velocity build passed live plugin verification')
+
+
+def prepare_gradle(env, work):
+    version = env['GRADLE_VERSION']
+    expected = env['GRADLE_SHA256']
+    sha_url = f'https://services.gradle.org/distributions/gradle-{version}-bin.zip.sha256'
+    zip_url = f'https://services.gradle.org/distributions/gradle-{version}-bin.zip'
+    with urllib.request.urlopen(sha_url, timeout=60) as resp:
+        published = resp.read(128).decode('ascii').strip()
+    require(published == expected, 'Gradle checksum mismatch')
+    archive = work / 'gradle.zip'
+    with urllib.request.urlopen(zip_url, timeout=120) as resp, archive.open('wb') as out:
+        digest = hashlib.sha256()
+        while chunk := resp.read(1024 * 1024):
+            digest.update(chunk)
+            out.write(chunk)
+    require(digest.hexdigest() == expected, 'Gradle archive SHA-256 mismatch')
+    with zipfile.ZipFile(archive) as zf:
+        zf.extractall(work)
+    binary = work / f'gradle-{version}/bin/gradle'
+    binary.chmod(0o755)
+    return binary
+
+
+def make_velocity_verifier(directory, env, limbo_jar, floodgate_jar, floodgate_version, gradle_bin, work):
+    runtime_cache = work / 'runtime-cache'
+    runtime_plugins = smoke_test.fetch_runtime_plugins(runtime_cache)
+    gradle_home = work / 'gradle-home'
+    gradle_cache = work / 'gradle-cache'
+
+    def verify(candidate):
+        attempt = work / f"vel-{candidate['version']}-{candidate['build']}"
+        attempt.mkdir(parents=True, exist_ok=True)
+        velocity_jar = attempt / 'velocity.jar'
+        download(candidate, 'velocity', velocity_jar)
+        build_out = attempt / 'gradle-build'
+        subprocess.run([
+            str(gradle_bin), '--no-daemon', '-p', str(directory / 'velocity-lobby'),
+            '--gradle-user-home', str(gradle_home), '--project-cache-dir', str(gradle_cache),
+            f'-PbuildOutputDir={build_out}', f'-PlimboApiJar={limbo_jar}',
+            f"-PvelocityVersion={candidate['version']}", f'-PvelocityServerJar={velocity_jar}',
+            f'-PfloodgateApiVersion={floodgate_version}', f'-PfloodgateApiJar={floodgate_jar}',
+            'clean', 'test', 'jar',
+        ], check=True)
+        lobby_jar = build_out / 'libs/justvoxel-lobby.jar'
+        require(lobby_jar.is_file(), 'Lobby build missing justvoxel-lobby.jar')
+        smoke_test.run_smoke_test(
+            velocity_jar, limbo_jar, lobby_jar,
+            geyser_jar=runtime_plugins['Geyser-Velocity.jar'],
+            floodgate_jar=runtime_plugins['floodgate-velocity.jar'],
+            whitelist_jar=runtime_plugins['global-whitelist.jar'],
+        )
+
+    return verify
 
 
 def changed(previous, candidate):
@@ -113,22 +196,47 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--directory', type=Path, default=Path(__file__).parent)
     parser.add_argument('--summary', type=Path, required=True)
+    parser.add_argument('--verify-compatibility', action='store_true')
     args = parser.parse_args()
     env = load_env(args.directory)
     old_limbo = load_pin(args.directory, 'limboapi')
     new_limbo = discover_limbo(old_limbo)
-    velocity = discover_velocity()
     floodgate = parse_floodgate(read_bytes(MAVEN + 'maven-metadata.xml'))
-    with tempfile.TemporaryDirectory() as work:
-        acquire_floodgate(floodgate, Path(work) / 'floodgate-api.jar')
+    skipped_velocity = []
+    if args.verify_compatibility:
+        candidates = discover_velocity_candidates(limit=8)
+        with tempfile.TemporaryDirectory(prefix='jv-network-update-') as work_str:
+            work = Path(work_str)
+            limbo_jar = work / 'limboapi.jar'
+            floodgate_jar = work / 'floodgate-api.jar'
+            download(new_limbo, 'limboapi', limbo_jar)
+            acquire_floodgate(floodgate, floodgate_jar)
+            gradle_bin = prepare_gradle(env, work)
+            verifier = make_velocity_verifier(args.directory, env, limbo_jar, floodgate_jar, floodgate, gradle_bin, work)
+            velocity, skipped_velocity = select_compatible_velocity(
+                candidates, env['VELOCITY_VERSION'], env['VELOCITY_BUILD'], verifier, allow_downgrade=True)
+    else:
+        velocity = discover_velocity()
+        with tempfile.TemporaryDirectory() as work:
+            acquire_floodgate(floodgate, Path(work) / 'floodgate-api.jar')
     require(new_limbo == discover_limbo(old_limbo), 'Release or tag changed during discovery; retry later')
     replacements = {}
     lines = ['Review Minecraft Network dependency updates before merging.', '']
     if changed(old_limbo, new_limbo):
         lines += [f"LimboAPI `{old_limbo['source_commit']}` -> `{new_limbo['source_commit']}`", '']
-    if newer_velocity(env['VELOCITY_VERSION'], env['VELOCITY_BUILD'], velocity):
+    velocity_changed = (
+        newer_velocity(env['VELOCITY_VERSION'], env['VELOCITY_BUILD'], velocity)
+        if not args.verify_compatibility
+        else (velocity['version'] != env['VELOCITY_VERSION'] or str(velocity['build']) != env['VELOCITY_BUILD'])
+    )
+    if velocity_changed:
         replacements.update(VELOCITY_VERSION=velocity['version'], VELOCITY_BUILD=str(velocity['build']))
         lines += [f"Velocity {env['VELOCITY_VERSION']} build {env['VELOCITY_BUILD']} -> Velocity {velocity['version']} build {velocity['build']}", '']
+    if skipped_velocity:
+        lines += ['Skipped incompatible Velocity releases during live 5-plugin verification:', '']
+        for candidate, reason in skipped_velocity:
+            lines.append(f"- Velocity {candidate['version']} build {candidate['build']}: {reason}")
+        lines.append('')
     if newer_floodgate(env['FLOODGATE_API_VERSION'], floodgate):
         replacements['FLOODGATE_API_VERSION'] = floodgate
         lines += [f"Floodgate API {env['FLOODGATE_API_VERSION']} -> Floodgate API {floodgate}", '']

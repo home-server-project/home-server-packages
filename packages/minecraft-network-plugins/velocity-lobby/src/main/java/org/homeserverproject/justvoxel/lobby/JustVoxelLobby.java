@@ -94,6 +94,7 @@ public final class JustVoxelLobby {
         // Limbo advertises the command; onChat handles it in the virtual session.
         lobby.registerCommand(meta, command);
         proxy.getCommandManager().register(meta, command);
+        logger.info("JustVoxel Lobby initialized ({} servers).", config.servers().size());
     }
 
     @Subscribe

@@ -33,6 +33,12 @@ mapfile -t jars < <(find "${work}/gradle-build/libs" -maxdepth 1 -type f -name '
 [[ "${#jars[@]}" == 1 && "${jars[0]}" == */justvoxel-lobby.jar ]]
 install -m0644 "${jars[0]}" "${output}/artifacts/justvoxel-lobby.jar"
 cp -a "${work}/gradle-build/test-results" "${output}/metadata/"
+if [[ ${SKIP_VELOCITY_SMOKE_TEST:-0} != 1 ]]; then
+    python3 "${package_dir}/smoke_test.py" \
+        --velocity-jar "${work}/inputs/velocity.jar" \
+        --limboapi-jar "${output}/artifacts/limboapi.jar" \
+        --lobby-jar "${output}/artifacts/justvoxel-lobby.jar"
+fi
 
 # Retain corresponding LimboAPI source at the committed revision, never the mutable tag.
 limbo_commit="$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1]))["source_commit"])' "${package_dir}/limboapi-update.json")"

@@ -16,6 +16,7 @@ import upstream as u
 import update
 import acquire
 import validate
+import smoke_test
 
 
 LEGACY_LIMBOAPI_PIN = {
@@ -558,6 +559,61 @@ class PayloadTests(unittest.TestCase):
             path.write_bytes(b'bad zip')
             with self.assertRaises(zipfile.BadZipFile):
                 validate.validate_jar(path, 'limboapi')
+
+
+class SmokeAndCompatibilityTests(unittest.TestCase):
+    def test_verify_boot_log_rejects_limboapi_velocity_441_crash(self):
+        broken_log = """
+[20:35:22 INFO]: Loaded plugin limboapi 1.2.0 by Elytrium
+[20:35:22 INFO]: Loaded plugin floodgate 2.2.5 by GeyserMC
+[20:35:22 INFO]: Loaded plugin global-whitelist 1.2.1 by UrAvgCode
+Caused by: java.lang.ClassCastException: class java.util.LinkedHashMap cannot be cast to class com.google.gson.internal.LinkedTreeMap
+[20:35:22 INFO]: Loaded plugin justvoxel-lobby 1.0.0 by
+[20:35:23 ERROR]: Couldn't pass ProxyInitializeEvent to justvoxel-lobby 1.0.0
+java.util.NoSuchElementException: No value present
+[20:35:24 INFO] [geyser]: Loading Geyser version 2.12.0-b1270
+[20:35:30 INFO] [geyser]: Done (6.334s)! Run /geyser help for help!
+"""
+        with self.assertRaisesRegex(ValueError, 'ClassCastException'):
+            smoke_test.verify_boot_log(broken_log)
+
+    def test_verify_boot_log_requires_all_five_plugins_and_lobby_init(self):
+        clean_log = """
+[20:35:22 INFO]: Loaded plugin limboapi 1.2.0 by Elytrium
+[20:35:22 INFO]: Loaded plugin floodgate 2.2.5 by GeyserMC
+[20:35:22 INFO]: Loaded plugin global-whitelist 1.2.1 by UrAvgCode
+[20:35:22 INFO]: Loaded plugin justvoxel-lobby 1.0.0 by
+[20:35:23 INFO]: [justvoxel-lobby]: JustVoxel Lobby initialized (0 servers).
+[20:35:24 INFO] [geyser]: Loading Geyser version 2.12.0-b1270
+[20:35:30 INFO] [geyser]: Done (6.334s)! Run /geyser help for help!
+"""
+        smoke_test.verify_boot_log(clean_log)
+        for marker in ('Loaded plugin limboapi 1.2.0 by Elytrium', 'JustVoxel Lobby initialized (0 servers).', 'Done (6.334s)!'):
+            with self.subTest(missing=marker), self.assertRaisesRegex(ValueError, 'missing required startup markers'):
+                smoke_test.verify_boot_log(clean_log.replace(marker, ''))
+
+    def test_select_compatible_velocity_skips_broken_releases_and_allows_recovery(self):
+        v441 = u.velocity_state('4.4.1', velocity(build=1, version='4.4.1'))
+        v440 = u.velocity_state('4.4.0', velocity(build=1, version='4.4.0'))
+        v431 = u.velocity_state('4.3.1', velocity(build=45, version='4.3.1'))
+        candidates = [v441, v440, v431]
+
+        def fail_44x(candidate):
+            if candidate['version'].startswith('4.4.'):
+                raise ValueError('ClassCastException in LimboAPI')
+
+        selected, skipped = update.select_compatible_velocity(candidates, '4.3.1', 45, fail_44x)
+        self.assertEqual(selected, v431)
+        self.assertEqual([c['version'] for c, _ in skipped], ['4.4.1', '4.4.0'])
+
+        recovered, skipped_recovery = update.select_compatible_velocity(
+            candidates, '4.4.1', 1, fail_44x, allow_downgrade=True)
+        self.assertEqual(recovered, v431)
+        self.assertEqual([c['version'] for c, _ in skipped_recovery], ['4.4.1', '4.4.0'])
+
+        upgraded, skipped_none = update.select_compatible_velocity(candidates, '4.3.1', 45, lambda c: None)
+        self.assertEqual(upgraded, v441)
+        self.assertEqual(skipped_none, [])
 
 
 if __name__ == '__main__':
