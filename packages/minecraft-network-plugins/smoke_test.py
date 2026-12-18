@@ -61,13 +61,17 @@ def open_trusted(url, binary=False):
     return urllib.request.urlopen(urllib.request.Request(url, headers=headers), timeout=60)
 
 
-def fetch_bytes(url, max_size=MAX_JAR_SIZE):
-    with open_trusted(url, binary=True) as response:
+def fetch_bytes(url, max_size=MAX_JAR_SIZE, *, binary=True):
+    with open_trusted(url, binary=binary) as response:
         parsed = urllib.parse.urlsplit(response.geturl())
         require(parsed.scheme == 'https' and parsed.netloc in TRUSTED_HOSTS, f'Untrusted redirect host: {parsed.netloc}')
         data = response.read(max_size + 1)
     require(0 < len(data) <= max_size, f'Unexpected response size from {url}')
     return data
+
+
+def fetch_json(url, max_size=1024 * 1024):
+    return json.loads(fetch_bytes(url, max_size=max_size, binary=False))
 
 
 def fetch_runtime_plugins(cache_dir):
@@ -77,7 +81,7 @@ def fetch_runtime_plugins(cache_dir):
 
     whitelist_path = cache / 'global-whitelist.jar'
     if not whitelist_path.is_file() or hashlib.sha256(whitelist_path.read_bytes()).hexdigest() != PINNED_WHITELIST_SHA256:
-        version = json.loads(fetch_bytes(PINNED_WHITELIST_URL, 1024 * 1024))
+        version = fetch_json(PINNED_WHITELIST_URL)
         require(version.get('project_id') == 'aKrMZ5cC' and version.get('version_number') == '1.2.1'
                 and 'velocity' in version.get('loaders', []), 'Unexpected global-whitelist metadata')
         files = [f for f in version.get('files', []) if f.get('primary') and f.get('filename', '').endswith('.jar')]
@@ -96,7 +100,7 @@ def fetch_runtime_plugins(cache_dir):
     for project, filename in (('geyser', 'Geyser-Velocity.jar'), ('floodgate', 'floodgate-velocity.jar')):
         dest = cache / filename
         meta_url = f'https://download.geysermc.org/v2/projects/{project}/versions/latest/builds/latest'
-        meta = json.loads(fetch_bytes(meta_url, 1024 * 1024))
+        meta = fetch_json(meta_url)
         require(meta.get('project_id') == project and meta.get('channel') == 'default'
                 and isinstance(meta.get('version'), str)
                 and re.fullmatch(r'[0-9.]+(?:-SNAPSHOT)?', meta['version']) is not None
@@ -152,15 +156,18 @@ def stage_server(work_dir, velocity_jar, limboapi_jar, lobby_jar, geyser_jar, fl
     udp_port = free_udp_port()
     (server / 'forwarding.secret').write_text(secrets.token_hex(16) + '\n')
     (server / 'velocity.toml').write_text(
-        'config-version = "2.7"\n'
+        'config-version = "2.9"\n'
         f'bind = "127.0.0.1:{tcp_port}"\n'
         'motd = "JustVoxel Smoke Test"\n'
         'online-mode = true\n'
+        'force-key-authentication = false\n'
         'player-info-forwarding-mode = "modern"\n'
         'forwarding-secret-file = "forwarding.secret"\n'
+        'forced-hosts = {}\n'
         '\n[servers]\n'
         'try = []\n'
-        '\n[forced-hosts]\n'
+        '\n[advanced]\n'
+        'bungee-plugin-message-channel = true\n'
     )
     lobby_dir = plugins / 'justvoxel-lobby'
     lobby_dir.mkdir(parents=True, exist_ok=True)
@@ -170,11 +177,21 @@ def stage_server(work_dir, velocity_jar, limboapi_jar, lobby_jar, geyser_jar, fl
     whitelist_dir = plugins / 'global-whitelist'
     whitelist_dir.mkdir(parents=True, exist_ok=True)
     (whitelist_dir / 'config.properties').write_text('white-list=false\nenforce-whitelist=false\n')
+    (whitelist_dir / 'whitelist.json').write_text('[]\n')
 
     floodgate_dir = plugins / 'floodgate'
     floodgate_dir.mkdir(parents=True, exist_ok=True)
     (floodgate_dir / 'key.pem').write_bytes(os.urandom(16))
-    (floodgate_dir / 'config.yml').write_text('key-file-name: key.pem\n')
+    (floodgate_dir / 'config.yml').write_text(
+        'key-file-name: key.pem\n'
+        'username-prefix: "."\n'
+        'replace-spaces: true\n'
+        '\nmetrics:\n'
+        '  enabled: false\n'
+        '  uuid: "00000000-0000-0000-0000-000000000000"\n'
+        '\nsend-floodgate-data: true\n'
+        'config-version: 3\n'
+    )
 
     geyser_dir = plugins / 'Geyser-Velocity'
     geyser_dir.mkdir(parents=True, exist_ok=True)
@@ -183,10 +200,9 @@ def stage_server(work_dir, velocity_jar, limboapi_jar, lobby_jar, geyser_jar, fl
         '  address: 127.0.0.1\n'
         f'  port: {udp_port}\n'
         '  clone-remote-port: false\n'
-        '  transport: raknet\n'
+        '  transport: nethernet\n'
         'remote:\n'
-        '  address: 127.0.0.1\n'
-        f'  port: {tcp_port}\n'
+        '  address: auto\n'
         '  auth-type: floodgate\n'
     )
     return server
@@ -235,11 +251,15 @@ def run_smoke_test(velocity_jar, limboapi_jar, lobby_jar, *,
         thread.start()
         deadline = time.monotonic() + timeout
         done_at = None
+        ready_at = None
         try:
             while time.monotonic() < deadline and proc.poll() is None:
+                now = time.monotonic()
                 if seen_done.is_set() and done_at is None:
-                    done_at = time.monotonic()
-                if (seen_done.is_set() and seen_lobby.is_set()) or (done_at is not None and time.monotonic() - done_at >= 5):
+                    done_at = now
+                if seen_done.is_set() and seen_lobby.is_set() and ready_at is None:
+                    ready_at = now
+                if (ready_at is not None and now - ready_at >= 2) or (done_at is not None and now - done_at >= 5):
                     break
                 time.sleep(0.25)
             if proc.poll() is None:
@@ -263,9 +283,9 @@ def run_smoke_test(velocity_jar, limboapi_jar, lobby_jar, *,
         log_text = ''.join(lines)
         try:
             verify_boot_log(log_text)
-        except ValueError:
+        except ValueError as err:
             tail = '\n'.join(log_text.splitlines()[-80:])
-            raise ValueError(f'Velocity smoke test failed.\n--- Velocity log tail ---\n{tail}')
+            raise ValueError(f'{err}\n--- Velocity log tail ---\n{tail}') from err
 
 
 def main():

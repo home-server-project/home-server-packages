@@ -615,6 +615,74 @@ java.util.NoSuchElementException: No value present
         self.assertEqual(upgraded, v441)
         self.assertEqual(skipped_none, [])
 
+    def test_fetch_runtime_plugins_uses_json_accept_for_metadata_and_binary_for_jars(self):
+        wl_jar = b'whitelist-jar'
+        geyser_jar = b'geyser-jar'
+        floodgate_jar = b'floodgate-jar'
+        wl_sha256 = hashlib.sha256(wl_jar).hexdigest()
+        wl_sha512 = hashlib.sha512(wl_jar).hexdigest()
+        wl_url = 'https://cdn.modrinth.com/data/aKrMZ5cC/versions/abc123/global-whitelist-1.2.1.jar'
+        geyser_meta_url = 'https://download.geysermc.org/v2/projects/geyser/versions/latest/builds/latest'
+        geyser_dl_url = 'https://download.geysermc.org/v2/projects/geyser/versions/2.12.2/builds/1344/downloads/velocity'
+        floodgate_meta_url = 'https://download.geysermc.org/v2/projects/floodgate/versions/latest/builds/latest'
+        floodgate_dl_url = 'https://download.geysermc.org/v2/projects/floodgate/versions/2.2.5-SNAPSHOT/builds/143/downloads/velocity'
+
+        payloads = {
+            smoke_test.PINNED_WHITELIST_URL: json.dumps({
+                'project_id': 'aKrMZ5cC',
+                'version_number': '1.2.1',
+                'loaders': ['velocity'],
+                'files': [{
+                    'primary': True,
+                    'filename': 'global-whitelist-1.2.1.jar',
+                    'url': wl_url,
+                    'size': len(wl_jar),
+                    'hashes': {'sha512': wl_sha512},
+                }],
+            }).encode(),
+            wl_url: wl_jar,
+            geyser_meta_url: json.dumps({
+                'project_id': 'geyser',
+                'channel': 'default',
+                'version': '2.12.2',
+                'build': 1344,
+                'downloads': {'velocity': {'sha256': hashlib.sha256(geyser_jar).hexdigest()}},
+            }).encode(),
+            geyser_dl_url: geyser_jar,
+            floodgate_meta_url: json.dumps({
+                'project_id': 'floodgate',
+                'channel': 'default',
+                'version': '2.2.5-SNAPSHOT',
+                'build': 143,
+                'downloads': {'velocity': {'sha256': hashlib.sha256(floodgate_jar).hexdigest()}},
+            }).encode(),
+            floodgate_dl_url: floodgate_jar,
+        }
+        calls = []
+
+        def fake_open_trusted(url, binary=False):
+            calls.append((url, binary))
+            resp = io.BytesIO(payloads[url])
+            resp.geturl = lambda: url
+            return resp
+
+        with tempfile.TemporaryDirectory() as directory, \
+                patch.object(smoke_test, 'PINNED_WHITELIST_SHA256', wl_sha256), \
+                patch.object(smoke_test, 'open_trusted', side_effect=fake_open_trusted):
+            result = smoke_test.fetch_runtime_plugins(Path(directory))
+            self.assertEqual(result['global-whitelist.jar'].read_bytes(), wl_jar)
+            self.assertEqual(result['Geyser-Velocity.jar'].read_bytes(), geyser_jar)
+            self.assertEqual(result['floodgate-velocity.jar'].read_bytes(), floodgate_jar)
+
+        self.assertEqual(calls, [
+            (smoke_test.PINNED_WHITELIST_URL, False),
+            (wl_url, True),
+            (geyser_meta_url, False),
+            (geyser_dl_url, True),
+            (floodgate_meta_url, False),
+            (floodgate_dl_url, True),
+        ])
+
 
 if __name__ == '__main__':
     unittest.main()
