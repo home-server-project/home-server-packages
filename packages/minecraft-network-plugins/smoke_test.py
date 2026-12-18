@@ -35,6 +35,7 @@ FATAL_PATTERNS = (
     re.compile(r"Can't create plugin"),
     re.compile(r'Unable to load plugin'),
     re.compile(r'Failed to load plugin'),
+    re.compile(r'Auth-type set to Floodgate but Floodgate is not installed'),
     re.compile(r'Minecraft Network is temporarily unavailable\.'),
 )
 
@@ -186,6 +187,17 @@ def stage_server(work_dir, velocity_jar, limboapi_jar, lobby_jar, geyser_jar, fl
         'key-file-name: key.pem\n'
         'username-prefix: "."\n'
         'replace-spaces: true\n'
+        '\ndisconnect:\n'
+        '  invalid-key: "Please connect through the official Geyser"\n'
+        '  invalid-arguments-length: "Expected {} arguments, got {}. Is Geyser up-to-date?"\n'
+        '\nplayer-link:\n'
+        '  enabled: false\n'
+        '  require-link: false\n'
+        '  enable-own-linking: false\n'
+        '  allowed: false\n'
+        '  link-code-timeout: 300\n'
+        '  type: sqlite\n'
+        '  enable-global-linking: false\n'
         '\nmetrics:\n'
         '  enabled: false\n'
         '  uuid: "00000000-0000-0000-0000-000000000000"\n'
@@ -237,13 +249,17 @@ def run_smoke_test(velocity_jar, limboapi_jar, lobby_jar, *,
         lines = []
         seen_done = threading.Event()
         seen_lobby = threading.Event()
+        seen_geyser_done = threading.Event()
 
         def reader():
             assert proc.stdout is not None
             for line in proc.stdout:
                 lines.append(line)
                 if 'Done (' in line:
-                    seen_done.set()
+                    if '[geyser]' in line.lower():
+                        seen_geyser_done.set()
+                    else:
+                        seen_done.set()
                 if 'JustVoxel Lobby initialized (' in line:
                     seen_lobby.set()
 
@@ -257,9 +273,9 @@ def run_smoke_test(velocity_jar, limboapi_jar, lobby_jar, *,
                 now = time.monotonic()
                 if seen_done.is_set() and done_at is None:
                     done_at = now
-                if seen_done.is_set() and seen_lobby.is_set() and ready_at is None:
+                if seen_done.is_set() and seen_lobby.is_set() and seen_geyser_done.is_set() and ready_at is None:
                     ready_at = now
-                if (ready_at is not None and now - ready_at >= 2) or (done_at is not None and now - done_at >= 5):
+                if (ready_at is not None and now - ready_at >= 1) or (done_at is not None and now - done_at >= 25):
                     break
                 time.sleep(0.25)
             if proc.poll() is None:

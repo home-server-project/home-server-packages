@@ -683,6 +683,21 @@ java.util.NoSuchElementException: No value present
             (floodgate_dl_url, True),
         ])
 
+    def test_stage_server_writes_complete_floodgate_config_and_rejects_missing_floodgate(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            jars = []
+            for name in ('velocity.jar', 'limboapi.jar', 'lobby.jar', 'geyser.jar', 'floodgate.jar', 'whitelist.jar'):
+                jar = root / name
+                jar.write_bytes(b'jar')
+                jars.append(jar)
+            server = smoke_test.stage_server(root / 'server', *jars)
+            floodgate_cfg = (server / 'plugins/floodgate/config.yml').read_text()
+            self.assertIn('player-link:', floodgate_cfg)
+            self.assertIn('config-version: 3', floodgate_cfg)
+        with self.assertRaisesRegex(ValueError, 'Auth-type set to Floodgate but Floodgate is not installed'):
+            smoke_test.verify_boot_log('[21:14:48 ERROR] [geyser]: Auth-type set to Floodgate but Floodgate is not installed! Disabling...\n')
+
 
 if __name__ == '__main__':
     unittest.main()
